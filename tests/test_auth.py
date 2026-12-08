@@ -8,7 +8,7 @@ from singer_sdk import typing as th
 from singer_sdk.authenticators import BasicAuthenticator
 from singer_sdk.exceptions import ConfigValidationError
 
-from tap_zendesk.auth import TOKEN_EXPIRY_MARGIN, ZendeskOAuthAuthenticator
+from tap_zendesk.auth import TOKEN_EXPIRY_MARGIN, ZendeskOAuthAuthenticator, zendesk_base_url
 from tap_zendesk.client import ZendeskStream
 from tap_zendesk.tap import TapZendesk
 
@@ -34,6 +34,7 @@ def _stream(config, name="dummy_stream"):
 
 def _token_response(token="token-1", expires_in=3600):
     response = MagicMock()
+    response.status_code = 200
     response.json.return_value = {
         "access_token": token,
         "token_type": "bearer",
@@ -100,14 +101,64 @@ def test_oauth_token_is_renewed_shortly_before_it_expires():
     assert post.call_count == 2
 
 
+def test_oauth_token_without_expires_in_uses_the_requested_lifetime():
+    stream = _stream({**OAUTH_CONFIG, "oauth_token_expires_in": 900})
+    response = _token_response()
+    del response.json.return_value["expires_in"]
+    with patch("singer_sdk.authenticators.requests.post", return_value=response):
+        _authorization(stream)
+
+    assert stream.authenticator.expires_in == 900
+
+
 def test_oauth_token_request_failure_stops_the_run():
     stream = _stream(OAUTH_CONFIG)
     response = MagicMock()
+    response.status_code = 401
     response.raise_for_status.side_effect = requests.HTTPError("401 Client Error")
-    response.json.return_value = {"error": "invalid_client"}
+    response.text = '{"error": "invalid_client"}'
     with patch("singer_sdk.authenticators.requests.post", return_value=response):
-        with pytest.raises(RuntimeError, match="Failed OAuth login"):
+        with pytest.raises(RuntimeError, match="Failed OAuth login.*invalid_client"):
             _authorization(stream)
+
+
+def test_oauth_token_request_does_not_follow_redirects():
+    stream = _stream(OAUTH_CONFIG)
+    redirect = MagicMock()
+    redirect.status_code = 302
+    with patch("singer_sdk.authenticators.requests.post", return_value=redirect) as post:
+        with pytest.raises(RuntimeError, match="redirected"):
+            _authorization(stream)
+
+    # The client secret is posted once, to Zendesk, and never forwarded.
+    assert post.call_count == 1
+    assert post.call_args.kwargs["allow_redirects"] is False
+    redirect.json.assert_not_called()
+
+
+@pytest.mark.parametrize("subdomain", ["example", "Example-Help", "a1", "x"])
+def test_valid_subdomains_are_accepted(subdomain):
+    assert zendesk_base_url(subdomain) == f"https://{subdomain}.zendesk.com"
+
+
+@pytest.mark.parametrize(
+    "subdomain",
+    ["", "evil.example", "evil.example/", "evil.example#", "user@evil.example", "a b", "-lead", "trail-", "a/b", "a:443", None],
+)
+def test_subdomains_that_could_change_the_host_are_rejected(subdomain):
+    with pytest.raises(ConfigValidationError, match="Invalid Zendesk subdomain"):
+        zendesk_base_url(subdomain)
+
+
+def test_invalid_subdomain_sends_no_credentials_anywhere():
+    stream = _stream({**OAUTH_CONFIG, "subdomain": "evil.example/"})
+    with patch("singer_sdk.authenticators.requests.post") as post:
+        with pytest.raises(ConfigValidationError, match="Invalid Zendesk subdomain"):
+            stream.authenticator
+        with pytest.raises(ConfigValidationError, match="Invalid Zendesk subdomain"):
+            stream.url_base
+
+    post.assert_not_called()
 
 
 def test_api_token_is_used_when_no_oauth_client_is_configured():

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import re
+
+import requests
 from singer_sdk.authenticators import OAuthAuthenticator, SingletonMeta
+from singer_sdk.exceptions import ConfigValidationError
 from singer_sdk.helpers._util import utc_now
 
 DEFAULT_OAUTH_SCOPE = "read"
@@ -10,6 +14,21 @@ DEFAULT_OAUTH_TOKEN_EXPIRES_IN = 3600
 # Renew this many seconds before the token expires, so a request never goes
 # out with a token that expires on the way.
 TOKEN_EXPIRY_MARGIN = 120
+TOKEN_REQUEST_TIMEOUT = 60
+SUBDOMAIN_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", re.IGNORECASE)
+
+
+def zendesk_base_url(subdomain: str) -> str:
+    """Return the root URL of a Zendesk account.
+
+    Credentials are sent to this host, so the subdomain must be a plain host
+    label: anything else (dots, slashes, ``@``, ...) could point the requests
+    at another host.
+    """
+    if not isinstance(subdomain, str) or not SUBDOMAIN_RE.fullmatch(subdomain):
+        msg = f"Invalid Zendesk subdomain {subdomain!r}: expected only letters, digits and hyphens."
+        raise ConfigValidationError(msg)
+    return f"https://{subdomain}.zendesk.com"
 
 
 class ZendeskOAuthAuthenticator(OAuthAuthenticator, metaclass=SingletonMeta):
@@ -34,6 +53,40 @@ class ZendeskOAuthAuthenticator(OAuthAuthenticator, metaclass=SingletonMeta):
             "expires_in": self.config.get("oauth_token_expires_in") or DEFAULT_OAUTH_TOKEN_EXPIRES_IN,
         }
 
+    def update_access_token(self) -> None:
+        """Request a new access token.
+
+        Same as the SDK implementation, except that redirects are not followed:
+        the request carries the client secret, which must only ever be sent to
+        the Zendesk token endpoint.
+
+        Raises:
+            RuntimeError: When the token request is redirected or fails.
+        """
+        request_time = utc_now()
+        response = requests.post(
+            self.auth_endpoint,
+            headers=self._oauth_headers,
+            data=self.oauth_request_payload,
+            timeout=TOKEN_REQUEST_TIMEOUT,
+            allow_redirects=False,
+        )
+        if 300 <= response.status_code < 400:
+            msg = f"Failed OAuth login, the token request was redirected (HTTP {response.status_code})."
+            raise RuntimeError(msg)
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as ex:
+            msg = f"Failed OAuth login, response was '{response.text[:500]}'. {ex}"
+            raise RuntimeError(msg) from ex
+
+        token_json = response.json()
+        self.access_token = token_json["access_token"]
+        # Zendesk echoes the lifetime it granted; fall back to the one requested.
+        self.expires_in = int(token_json.get("expires_in") or self.oauth_request_body["expires_in"])
+        self.last_refreshed = request_time
+        self.logger.info("Received a Zendesk OAuth access token valid for %s seconds.", self.expires_in)
+
     def is_token_valid(self) -> bool:
         """Return whether the current token can still be used for a request."""
         if self.last_refreshed is None or not self.expires_in:
@@ -46,5 +99,5 @@ class ZendeskOAuthAuthenticator(OAuthAuthenticator, metaclass=SingletonMeta):
         """Return the authenticator for the stream's Zendesk subdomain."""
         return cls(
             stream=stream,
-            auth_endpoint=f"https://{stream.config['subdomain']}.zendesk.com/oauth/tokens",
+            auth_endpoint=f"{zendesk_base_url(stream.config['subdomain'])}/oauth/tokens",
         )

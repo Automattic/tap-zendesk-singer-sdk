@@ -15,7 +15,7 @@ from singer_sdk.helpers.jsonpath import extract_jsonpath
 from singer_sdk.pagination import BaseHATEOASPaginator
 from singer_sdk.streams import RESTStream
 
-from tap_zendesk.auth import ZendeskOAuthAuthenticator
+from tap_zendesk.auth import ZendeskOAuthAuthenticator, zendesk_base_url
 
 _Auth = Callable[[requests.PreparedRequest], requests.PreparedRequest]
 
@@ -31,7 +31,7 @@ class ZendeskStream(RESTStream):
     @property
     def url_base(self) -> str:
         """Return the API URL root, configurable via tap settings."""
-        return f"https://{self.config['subdomain']}.zendesk.com"
+        return zendesk_base_url(self.config["subdomain"])
 
     @property
     def authenticator(self) -> _Auth:
