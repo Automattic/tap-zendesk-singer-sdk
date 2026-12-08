@@ -15,11 +15,48 @@ class TapZendesk(Tap):
 
     config_jsonschema = th.PropertiesList(
         th.Property(
+            "client_id",
+            th.StringType,
+            description=(
+                "Unique identifier of a confidential Zendesk OAuth client. With "
+                "client_secret, makes the tap authenticate with the OAuth client "
+                "credentials flow."
+            ),
+        ),
+        th.Property(
+            "client_secret",
+            th.StringType,
+            secret=True,  # Flag config as protected.
+            description="Secret of the Zendesk OAuth client",
+        ),
+        th.Property(
+            "oauth_scope",
+            th.StringType,
+            default="read",
+            description="Space-separated scopes requested for the OAuth access token",
+        ),
+        th.Property(
+            "oauth_token_expires_in",
+            th.IntegerType,
+            default=3600,
+            description=(
+                "Lifetime in seconds of each OAuth access token (300 to 172800). "
+                "The tap requests a new one shortly before it expires."
+            ),
+        ),
+        th.Property(
+            "email",
+            th.StringType,
+            description="Email of the Zendesk user the API token belongs to (API token authentication)",
+        ),
+        th.Property(
             "api_token",
             th.StringType,
-            required=True,
             secret=True,  # Flag config as protected.
-            description="The token to authenticate against the API service",
+            description=(
+                "Zendesk API token, used with email when no OAuth client is set. "
+                "Zendesk deactivates API tokens on 2027-04-30."
+            ),
         ),
         th.Property(
             "subdomain",
