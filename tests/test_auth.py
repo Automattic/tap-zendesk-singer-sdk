@@ -8,7 +8,12 @@ from singer_sdk import typing as th
 from singer_sdk.authenticators import BasicAuthenticator
 from singer_sdk.exceptions import ConfigValidationError
 
-from tap_zendesk.auth import TOKEN_EXPIRY_MARGIN, ZendeskOAuthAuthenticator, zendesk_base_url
+from tap_zendesk.auth import (
+    TOKEN_EXPIRY_MARGIN,
+    TOKEN_REQUEST_MAX_TRIES,
+    ZendeskOAuthAuthenticator,
+    zendesk_base_url,
+)
 from tap_zendesk.client import ZendeskStream
 from tap_zendesk.tap import TapZendesk
 
@@ -120,6 +125,113 @@ def test_oauth_token_request_failure_stops_the_run():
     with patch("singer_sdk.authenticators.requests.post", return_value=response):
         with pytest.raises(RuntimeError, match="Failed OAuth login.*invalid_client"):
             _authorization(stream)
+
+
+def test_oauth_token_request_rejected_credentials_are_not_retried():
+    stream = _stream(OAUTH_CONFIG)
+    response = MagicMock()
+    response.status_code = 401
+    response.raise_for_status.side_effect = requests.HTTPError("401 Client Error")
+    response.text = '{"error": "invalid_client"}'
+    with patch("singer_sdk.authenticators.requests.post", return_value=response) as post:
+        with pytest.raises(RuntimeError, match="invalid_client"):
+            _authorization(stream)
+
+    assert post.call_count == 1
+
+
+def _server_error(status_code=503):
+    response = MagicMock()
+    response.status_code = status_code
+    return response
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        requests.ConnectionError("connection reset"),
+        requests.Timeout("timed out"),
+        _server_error(503),
+        _server_error(429),
+    ],
+    ids=["connection-error", "timeout", "http-503", "http-429"],
+)
+def test_oauth_token_request_is_retried_after_a_transient_failure(failure):
+    stream = _stream(OAUTH_CONFIG)
+    with (
+        patch("backoff._sync.time.sleep") as sleep,
+        patch("singer_sdk.authenticators.requests.post", side_effect=[failure, failure, _token_response()]) as post,
+    ):
+        assert _authorization(stream) == "Bearer token-1"
+
+    assert post.call_count == 3
+    assert sleep.call_count == 2
+    # Every attempt, not only the first, refuses redirects.
+    assert all(call.kwargs["allow_redirects"] is False for call in post.call_args_list)
+
+
+def test_oauth_token_request_gives_up_after_repeated_transient_failures():
+    stream = _stream(OAUTH_CONFIG)
+    with (
+        patch("backoff._sync.time.sleep"),
+        patch("singer_sdk.authenticators.requests.post", return_value=_server_error(503)) as post,
+    ):
+        with pytest.raises(RuntimeError, match=f"after {TOKEN_REQUEST_MAX_TRIES} attempts.*HTTP 503"):
+            _authorization(stream)
+
+    assert post.call_count == TOKEN_REQUEST_MAX_TRIES
+
+
+def _api_response(status_code=200):
+    response = MagicMock()
+    response.status_code = status_code
+    response.headers = {}
+    response.json.return_value = {}
+    response.reason = "Service Unavailable" if status_code >= 500 else "OK"
+    response.content = b"{}"
+    response.url = "https://example.zendesk.com/api/v2/tickets"
+    return response
+
+
+def test_retried_api_request_is_signed_again_with_a_fresh_token():
+    """A retry replays the prepared request: it must not carry an expired token."""
+    stream = _stream(OAUTH_CONFIG)
+    stream.path = "/api/v2/tickets"
+    sent_tokens = []
+
+    def send(request, **_):
+        sent_tokens.append(request.headers["Authorization"])
+        if len(sent_tokens) == 1:
+            # The first attempt fails, and the token expires before the retry.
+            stream.authenticator.last_refreshed -= timedelta(seconds=3600)
+            return _api_response(503)
+        return _api_response(200)
+
+    tokens = [_token_response("token-1"), _token_response("token-2")]
+    with (
+        patch("backoff._sync.time.sleep"),
+        patch("singer_sdk.authenticators.requests.post", side_effect=tokens),
+        patch.object(stream.requests_session, "send", side_effect=send),
+        patch.object(stream, "_write_request_duration_log"),
+    ):
+        prepared = stream.build_prepared_request(method="GET", url="https://example.zendesk.com/api/v2/tickets")
+        stream.request_decorator(stream._request)(prepared, None)
+
+    assert sent_tokens == ["Bearer token-1", "Bearer token-2"]
+
+
+def test_api_token_requests_are_still_signed_on_every_attempt():
+    stream = _stream({"subdomain": "example", "email": "agent@example.com", "api_token": "tok"})
+    stream.path = "/api/v2/tickets"
+    sent = []
+    with (
+        patch.object(stream.requests_session, "send", side_effect=lambda r, **_: sent.append(r) or _api_response()),
+        patch.object(stream, "_write_request_duration_log"),
+    ):
+        request = requests.Request("GET", "https://example.zendesk.com/api/v2/tickets").prepare()
+        stream._request(request, None)
+
+    assert sent[0].headers["Authorization"].startswith("Basic ")
 
 
 def test_oauth_token_request_does_not_follow_redirects():

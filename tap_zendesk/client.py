@@ -179,6 +179,10 @@ class ZendeskStream(RESTStream):
         prepared_request: requests.PreparedRequest,
         context: dict | None,
     ) -> requests.Response:
+        # A retry replays the same prepared request, possibly minutes after it
+        # was built. Sign it again on every attempt so that it never goes out
+        # with an OAuth token that expired in the meantime.
+        self.authenticator(prepared_request)
         response = self.requests_session.send(prepared_request, timeout=self.timeout)
         self._write_request_duration_log(
             endpoint=self.path,

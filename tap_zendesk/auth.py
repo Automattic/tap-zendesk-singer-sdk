@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import backoff
 import requests
 from singer_sdk.authenticators import OAuthAuthenticator, SingletonMeta
 from singer_sdk.exceptions import ConfigValidationError
@@ -15,6 +16,9 @@ DEFAULT_OAUTH_TOKEN_EXPIRES_IN = 3600
 # out with a token that expires on the way.
 TOKEN_EXPIRY_MARGIN = 120
 TOKEN_REQUEST_TIMEOUT = 60
+# A run requests a new token about once an hour, so one failed token request
+# would otherwise end a sync that has been running for hours.
+TOKEN_REQUEST_MAX_TRIES = 5
 SUBDOMAIN_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", re.IGNORECASE)
 
 
@@ -29,6 +33,10 @@ def zendesk_base_url(subdomain: str) -> str:
         msg = f"Invalid Zendesk subdomain {subdomain!r}: expected only letters, digits and hyphens."
         raise ConfigValidationError(msg)
     return f"https://{subdomain}.zendesk.com"
+
+
+class _RetriableTokenRequestError(Exception):
+    """The token endpoint answered with a status worth retrying (429 or 5xx)."""
 
 
 class ZendeskOAuthAuthenticator(OAuthAuthenticator, metaclass=SingletonMeta):
@@ -60,17 +68,18 @@ class ZendeskOAuthAuthenticator(OAuthAuthenticator, metaclass=SingletonMeta):
         the request carries the client secret, which must only ever be sent to
         the Zendesk token endpoint.
 
+        Network errors, 429 and 5xx answers are retried. Rejected credentials
+        (4xx) and redirects are not: retrying cannot fix them.
+
         Raises:
             RuntimeError: When the token request is redirected or fails.
         """
         request_time = utc_now()
-        response = requests.post(
-            self.auth_endpoint,
-            headers=self._oauth_headers,
-            data=self.oauth_request_payload,
-            timeout=TOKEN_REQUEST_TIMEOUT,
-            allow_redirects=False,
-        )
+        try:
+            response = self._request_token()
+        except (requests.ConnectionError, requests.Timeout, _RetriableTokenRequestError) as ex:
+            msg = f"Failed OAuth login after {TOKEN_REQUEST_MAX_TRIES} attempts. {ex}"
+            raise RuntimeError(msg) from ex
         if 300 <= response.status_code < 400:
             msg = f"Failed OAuth login, the token request was redirected (HTTP {response.status_code})."
             raise RuntimeError(msg)
@@ -86,6 +95,26 @@ class ZendeskOAuthAuthenticator(OAuthAuthenticator, metaclass=SingletonMeta):
         self.expires_in = int(token_json.get("expires_in") or self.oauth_request_body["expires_in"])
         self.last_refreshed = request_time
         self.logger.info("Received a Zendesk OAuth access token valid for %s seconds.", self.expires_in)
+
+    @backoff.on_exception(
+        backoff.expo,
+        (requests.ConnectionError, requests.Timeout, _RetriableTokenRequestError),
+        max_tries=TOKEN_REQUEST_MAX_TRIES,
+        factor=2,
+    )
+    def _request_token(self) -> requests.Response:
+        """Send the token request, without following redirects."""
+        response = requests.post(
+            self.auth_endpoint,
+            headers=self._oauth_headers,
+            data=self.oauth_request_payload,
+            timeout=TOKEN_REQUEST_TIMEOUT,
+            allow_redirects=False,
+        )
+        if response.status_code == 429 or response.status_code >= 500:
+            msg = f"HTTP {response.status_code} from the token endpoint"
+            raise _RetriableTokenRequestError(msg)
+        return response
 
     def is_token_valid(self) -> bool:
         """Return whether the current token can still be used for a request."""
