@@ -10,9 +10,12 @@ from urllib.parse import parse_qsl
 import requests
 from requests import Response
 from singer_sdk.authenticators import BasicAuthenticator
+from singer_sdk.exceptions import ConfigValidationError
 from singer_sdk.helpers.jsonpath import extract_jsonpath
 from singer_sdk.pagination import BaseHATEOASPaginator
 from singer_sdk.streams import RESTStream
+
+from tap_zendesk.auth import ZendeskOAuthAuthenticator, zendesk_base_url
 
 _Auth = Callable[[requests.PreparedRequest], requests.PreparedRequest]
 
@@ -28,20 +31,30 @@ class ZendeskStream(RESTStream):
     @property
     def url_base(self) -> str:
         """Return the API URL root, configurable via tap settings."""
-        return f"https://{self.config['subdomain']}.zendesk.com"
+        return zendesk_base_url(self.config["subdomain"])
 
     @property
-    def authenticator(self) -> BasicAuthenticator:
-        """Return a new authenticator object.
+    def authenticator(self) -> _Auth:
+        """Return the authenticator for the configured credentials.
+
+        OAuth client credentials are used when ``client_id`` and
+        ``client_secret`` are set. Otherwise the tap falls back to the
+        ``email`` + ``api_token`` pair, which Zendesk stops accepting on
+        2027-04-30.
 
         Returns:
             An authenticator instance.
         """
-        return BasicAuthenticator(
-            self,
-            username=f"{self.config['email']}/token",
-            password=self.config['api_token'],
-        )
+        if self.config.get("client_id") and self.config.get("client_secret"):
+            return ZendeskOAuthAuthenticator.create_for_stream(self)
+        if self.config.get("email") and self.config.get("api_token"):
+            return BasicAuthenticator(
+                self,
+                username=f"{self.config['email']}/token",
+                password=self.config["api_token"],
+            )
+        msg = "Set either client_id and client_secret (OAuth) or email and api_token."
+        raise ConfigValidationError(msg)
 
     def get_url_params(
         self,
@@ -166,6 +179,10 @@ class ZendeskStream(RESTStream):
         prepared_request: requests.PreparedRequest,
         context: dict | None,
     ) -> requests.Response:
+        # A retry replays the same prepared request, possibly minutes after it
+        # was built. Sign it again on every attempt so that it never goes out
+        # with an OAuth token that expired in the meantime.
+        self.authenticator(prepared_request)
         response = self.requests_session.send(prepared_request, timeout=self.timeout)
         self._write_request_duration_log(
             endpoint=self.path,

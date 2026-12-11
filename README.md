@@ -53,9 +53,40 @@ environment variable is set either in the terminal context or in the `.env` file
 
 ### Source Authentication and Authorization
 
-<!--
-Developer TODO: If your tap requires special access on the source system, or any special authentication requirements, provide those here.
--->
+The tap supports two ways to authenticate. Both need `subdomain` (the `SUBDOMAIN` in `SUBDOMAIN.zendesk.com`).
+
+#### OAuth client credentials (recommended)
+
+Set `client_id` and `client_secret`. The tap exchanges them for a short-lived access token at
+`https://SUBDOMAIN.zendesk.com/oauth/tokens` and requests a new one shortly before the current one expires.
+Nothing is written to disk and there is no refresh token to store.
+
+| Setting | Default | Description |
+|---|---|---|
+| `client_id` | | Identifier of the Zendesk OAuth client |
+| `client_secret` | | Secret of that client |
+| `oauth_scope` | `read` | Scopes requested for the access token. `read` covers every endpoint the tap uses |
+| `oauth_token_expires_in` | `3600` | Lifetime of each access token in seconds (Zendesk allows 300 to 172800) |
+
+In Zendesk Admin Center (Apps and integrations > APIs > OAuth clients), create an OAuth client with client
+kind **Confidential**. `client_id` is the client's **Identifier**, not its name or numeric id. The secret is
+shown in full only when the client is created. The tap acts as the user who owns the client, so that user
+needs read access to the data being synced.
+
+#### Email and API token (legacy)
+
+Set `email` and `api_token`. Zendesk is
+[removing API tokens](https://support.zendesk.com/hc/en-us/articles/10851263566234-Announcing-the-removal-of-API-tokens-as-an-authentication-method-for-API-requests):
+no new tokens can be created, and existing ones stop working on 2027-04-30.
+
+#### Which one is used
+
+- `client_id` and `client_secret` both set: OAuth, even if `email` and `api_token` are also set.
+- Otherwise `email` and `api_token`.
+- Neither pair complete: the tap stops with a configuration error.
+
+This makes it possible to move an existing deployment to OAuth by adding the two OAuth settings, and to go back
+by removing them.
 
 ## Usage
 
